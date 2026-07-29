@@ -13,6 +13,7 @@ RGA 是瑞芯微的 2D 加速引擎，可执行 BLIT、调整大小、旋转和�
   - [特性](#特性)
   - [环境要求](#环境要求)
   - [编译与安装](#编译与安装)
+  - [应用源码补丁](#应用源码补丁)
   - [快速体验](#快速体验)
   - [高级用法](#高级用法)
     - [core-mask 属性](#core-mask-属性)
@@ -141,6 +142,99 @@ Element Properties:
                         flags: readable, writable
                         Boolean. Default: true
 ```
+
+## 应用源码补丁
+
+仓库提供的
+[`0001-dmabuf-memory-import-and-rga-core-selection.patch`](patches/0001-dmabuf-memory-import-and-rga-core-selection.patch)
+适用于原仓库提交 `223ecb2` 的基线源码。补丁只包含
+`plugins/gstrgavideoconvert.c` 和 `plugins/gstrgavideoconvert.h` 的改动，不包含补丁文件本身或文档改动。
+
+### 从新仓库获取
+
+```bash
+git clone https://github.com/rrrrio/gstreamer-rga.git
+cd gstreamer-rga
+PATCH_FILE="$PWD/patches/0001-dmabuf-memory-import-and-rga-core-selection.patch"
+git apply --check "$PATCH_FILE"
+git apply "$PATCH_FILE"
+```
+
+新仓库已经包含补丁文件，直接使用仓库内的 `PATCH_FILE` 路径即可，不需要校验提交号。
+
+### 从原仓库获取
+
+```bash
+git clone --branch master https://github.com/corenel/gstreamer-rga.git gstreamer-rga-original
+cd gstreamer-rga-original
+# 确认使用补丁要求的原仓库提交
+git switch --detach 223ecb2
+test "$(git rev-parse --short HEAD)" = "223ecb2"
+
+# PATCH_FILE 必须指向从新仓库获取的补丁文件
+PATCH_FILE="/absolute/path/to/gstreamer-rga/patches/0001-dmabuf-memory-import-and-rga-core-selection.patch"
+git apply --check "$PATCH_FILE"
+git apply "$PATCH_FILE"
+```
+
+两种来源应用补丁后，执行编译和安装：
+
+```bash
+git status --short
+meson setup build
+ninja -C build
+sudo ninja -C build install
+```
+
+若从原仓库获取源码，必须将 `PATCH_FILE` 替换为补丁文件的实际绝对路径。应用后按以下步骤验证：
+
+```bash
+# 确认补丁只产生预期源码改动，且没有空白错误
+git diff --stat
+git diff --check
+
+# 确认插件已注册，并检查 pad caps 中是否包含 video/x-raw(memory:DMABuf)
+gst-inspect-1.0 rgavideoconvert
+
+# 运行最小转换管线，成功结束即表示基本转换路径可用
+gst-launch-1.0 -e videotestsrc num-buffers=10 ! \
+  video/x-raw,width=1920,height=1080,format=NV12 ! \
+  rgavideoconvert ! video/x-raw,width=640,height=480,format=BGR ! fakesink
+```
+
+安装后直接确认 GStreamer 加载的插件包含本补丁新增的代码。由于插件版本号没有变化，不能只检查版本号：
+
+```bash
+installed_plugin="$(gst-inspect-1.0 rgavideoconvert \
+  | sed -n 's/^  Filename[[:space:]]*//p')"
+test -n "$installed_plugin" && test -f "$installed_plugin"
+gst-inspect-1.0 rgavideoconvert \
+  | grep -F 'video/x-raw(memory:DMABuf)'
+strings "$installed_plugin" | grep -F 'memory path='
+echo "installed plugin: $installed_plugin"
+```
+
+上述两个 `grep` 都成功，表示安装文件已经包含 DMABUF caps 和内存路径日志逻辑；旧版本
+插件不会出现这些内容。如果路径指向旧安装目录，请先设置正确的 `GST_PLUGIN_PATH_1_0`，
+清理 `~/.cache/gstreamer-1.0/` 后重新执行 `gst-inspect-1.0`。
+
+若上游或下游提供 DMABUF 缓冲区，可使用以下命令观察实际内存路径：
+
+```bash
+GST_DEBUG="rgavideoconvert:6" gst-launch-1.0 -e <你的 DMABUF 视频管线>
+```
+
+日志中的 `memory path=dmabuf` 表示使用了 DMABUF 导入；`memory path=host-import`
+表示使用了主机内存导入。使用
+`git apply -R "$PATCH_FILE"`
+可以回滚补丁。若工作树已经包含相同源码改动，请不要重复应用补丁。
+
+上述管线需要 Rockchip 设备节点 `/dev/rga`。如果日志出现
+`failed to open /dev/rga`，请在目标开发板或已正确加载 RGA 驱动的环境中执行运行时验证；
+补丁本身仍可在无 RGA 设备的环境中完成应用检查和编译检查。
+
+补丁文件 SHA-256：
+`b9bfeb23862d16c624fa92e01a8611299b453d86dfc6c4245227862ec83a60f1`。
 
 ## 快速体验
 

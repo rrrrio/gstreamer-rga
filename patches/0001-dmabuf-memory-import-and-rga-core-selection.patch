@@ -1,0 +1,471 @@
+diff --git a/plugins/gstrgavideoconvert.c b/plugins/gstrgavideoconvert.c
+index 4ecff8e..a573133 100644
+--- a/plugins/gstrgavideoconvert.c
++++ b/plugins/gstrgavideoconvert.c
+@@ -71,28 +71,85 @@ static gboolean gst_rga_video_convert_set_info(GstVideoFilter *filter,
+ static GstFlowReturn gst_rga_video_convert_transform_frame(
+     GstVideoFilter *filter, GstVideoFrame *inframe, GstVideoFrame *outframe);
+ 
++typedef enum {
++  GST_RGA_MEMORY_HOST = 0,
++  GST_RGA_MEMORY_DMABUF,
++} GstRgaMemoryKind;
++
++typedef struct {
++  RgaSURF_FORMAT format;
++  guint width;
++  guint height;
++  guint wstride;
++  guint hstride;
++} GstRgaFrameLayout;
++
++typedef struct {
++  GstMapInfo map_info;
++  rga_buffer_handle_t handle;
++  GstRgaMemoryKind kind;
++  gboolean mapped;
++} GstRgaImportedBuffer;
++
++static const gchar *gst_rga_memory_kind_to_string(GstRgaMemoryKind kind) {
++  switch (kind) {
++    case GST_RGA_MEMORY_DMABUF:
++      return "dmabuf";
++    case GST_RGA_MEMORY_HOST:
++    default:
++      return "host-import";
++  }
++}
++
++static void gst_rga_maybe_log_memory_path(GstRgaVideoConvert *rgavideoconvert,
++                                          const gchar *label, gint *last_kind,
++                                          const GstRgaImportedBuffer *imported,
++                                          const GstRgaFrameLayout *layout) {
++  if (rgavideoconvert == NULL || label == NULL || last_kind == NULL ||
++      imported == NULL || layout == NULL) {
++    return;
++  }
++  if (*last_kind == (gint)imported->kind) {
++    return;
++  }
++
++  *last_kind = (gint)imported->kind;
++  GST_INFO_OBJECT(
++      rgavideoconvert, "%s memory path=%s format=%d size=%ux%u stride=%ux%u",
++      label, gst_rga_memory_kind_to_string(imported->kind), layout->format,
++      layout->width, layout->height, layout->wstride, layout->hstride);
++}
++
+ /* pad templates */
+ 
+-#define VIDEO_SRC_CAPS                                                         \
+-  "video/x-raw, "                                                              \
+-  "format = (string) "                                                         \
++#define VIDEO_RGA_FORMATS                                                      \
+   "{ I420, YV12, NV12, NV21, Y42B, NV16, NV61, RGB16, RGB15, BGR, RGB, BGRA, " \
+-  "RGBA, BGRx, RGBx }"                                                         \
+-  ", "                                                                         \
+-  "width = (int) [ 1, 4096 ] ,"                                                \
+-  "height = (int) [ 1, 4096 ] ,"                                               \
++  "RGBA, BGRx, RGBx }"
++
++#define VIDEO_SRC_CAPS_BASE              \
++  "format = (string) " VIDEO_RGA_FORMATS \
++  ", "                                   \
++  "width = (int) [ 1, 4096 ] , "         \
++  "height = (int) [ 1, 4096 ] , "        \
+   "framerate = (fraction) [ 0, max ]"
+ 
+-#define VIDEO_SINK_CAPS                                                        \
+-  "video/x-raw, "                                                              \
+-  "format = (string) "                                                         \
+-  "{ I420, YV12, NV12, NV21, Y42B, NV16, NV61, RGB16, RGB15, BGR, RGB, BGRA, " \
+-  "RGBA, BGRx, RGBx }"                                                         \
+-  ", "                                                                         \
+-  "width = (int) [ 1, 8192 ] ,"                                                \
+-  "height = (int) [ 1, 8192 ] ,"                                               \
++#define VIDEO_SINK_CAPS_BASE             \
++  "format = (string) " VIDEO_RGA_FORMATS \
++  ", "                                   \
++  "width = (int) [ 1, 8192 ] , "         \
++  "height = (int) [ 1, 8192 ] , "        \
+   "framerate = (fraction) [ 0, max ]"
+ 
++#define VIDEO_SRC_CAPS                               \
++  "video/x-raw(memory:DMABuf), " VIDEO_SRC_CAPS_BASE \
++  "; "                                               \
++  "video/x-raw, " VIDEO_SRC_CAPS_BASE
++
++#define VIDEO_SINK_CAPS                               \
++  "video/x-raw(memory:DMABuf), " VIDEO_SINK_CAPS_BASE \
++  "; "                                                \
++  "video/x-raw, " VIDEO_SINK_CAPS_BASE
++
+ /* element properties */
+ 
+ typedef enum {
+@@ -143,7 +200,7 @@ static void gst_rga_video_convert_class_init(GstRgaVideoConvertClass *klass) {
+ 
+   /* element properties */
+   static const GFlagsValue mask_values[] = {
+-      {IM_SCHEDULER_RGA3_DEFAULT, "auto", "auto"},
++      {IM_SCHEDULER_DEFAULT, "auto", "auto"},
+       {IM_SCHEDULER_RGA3_CORE0, "rga3_core0", "rga3_core0"},
+       {IM_SCHEDULER_RGA3_CORE1, "rga3_core1", "rga3_core1"},
+       {IM_SCHEDULER_RGA2_CORE0, "rga2_core0", "rga2_core0"},
+@@ -154,7 +211,7 @@ static void gst_rga_video_convert_class_init(GstRgaVideoConvertClass *klass) {
+ 
+   rga_props[GST_RGA_PROP_CORE_MASK] = g_param_spec_flags(
+       "core-mask", "Core mask", "Select which RGA core(s) to use (bit-mask)",
+-      mask_type, IM_SCHEDULER_RGA3_DEFAULT, /* default == auto */
++      mask_type, IM_SCHEDULER_DEFAULT, /* default == auto */
+       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+ 
+   gobject_class->set_property = gst_rga_video_convert_set_property;
+@@ -200,10 +257,29 @@ static RgaSURF_FORMAT gst_gst_format_to_rga_format(GstVideoFormat format) {
+   }
+ }
+ 
+-static gboolean gst_set_rga_info(rga_info_t *info, RgaSURF_FORMAT format,
+-                                 guint width, guint height, guint hstride,
+-                                 guint vstride) {
++static gboolean gst_fill_rga_frame_layout(GstVideoFrame *frame,
++                                          GstRgaFrameLayout *layout) {
+   gint pixel_stride;
++  guint width;
++  guint height;
++  guint wstride;
++  guint hstride;
++  RgaSURF_FORMAT format;
++
++  g_return_val_if_fail(frame != NULL, FALSE);
++  g_return_val_if_fail(layout != NULL, FALSE);
++
++  format = gst_gst_format_to_rga_format(GST_VIDEO_FRAME_FORMAT(frame));
++  if (format == RK_FORMAT_UNKNOWN) {
++    return FALSE;
++  }
++
++  width = GST_VIDEO_FRAME_WIDTH(frame);
++  height = GST_VIDEO_FRAME_HEIGHT(frame);
++  wstride = GST_VIDEO_FRAME_PLANE_STRIDE(frame, 0);
++  hstride = GST_VIDEO_FRAME_N_PLANES(frame) == 1
++                ? GST_VIDEO_INFO_HEIGHT(&frame->info)
++                : GST_VIDEO_INFO_PLANE_OFFSET(&frame->info, 1) / wstride;
+ 
+   switch (format) {
+     case RK_FORMAT_RGBX_8888:
+@@ -239,50 +315,89 @@ static gboolean gst_set_rga_info(rga_info_t *info, RgaSURF_FORMAT format,
+       return FALSE;
+   }
+ 
+-  if (info->fd < 0 && !info->virAddr) return FALSE;
+-
+-  if (hstride / pixel_stride >= width) hstride /= pixel_stride;
++  if (wstride / pixel_stride >= width) {
++    wstride /= pixel_stride;
++  }
+ 
+-  info->mmuFlag = 1;
+-  rga_set_rect(&info->rect, 0, 0, width, height, hstride, vstride, format);
++  layout->format = format;
++  layout->width = width;
++  layout->height = height;
++  layout->wstride = wstride;
++  layout->hstride = hstride;
+   return TRUE;
+ }
+ 
+-static gboolean gst_rga_info_from_video_frame(rga_info_t *info,
+-                                              GstVideoFrame *frame,
+-                                              GstMapInfo *mapInfo,
+-                                              GstMapFlags mapFlag) {
+-  RgaSURF_FORMAT rga_format =
+-      gst_gst_format_to_rga_format(GST_VIDEO_FRAME_FORMAT(frame));
+-
+-  guint width = GST_VIDEO_FRAME_WIDTH(frame);
+-  guint height = GST_VIDEO_FRAME_HEIGHT(frame);
+-  guint hstride = GST_VIDEO_FRAME_PLANE_STRIDE(frame, 0);
+-  guint vstride = GST_VIDEO_FRAME_N_PLANES(frame) == 1
+-                      ? GST_VIDEO_INFO_HEIGHT(&frame->info)
+-                      : GST_VIDEO_INFO_PLANE_OFFSET(&frame->info, 1) / hstride;
+-
+-  if (!gst_set_rga_info(info, rga_format, width, height, hstride, vstride)) {
+-    return FALSE;
++static void gst_rga_imported_buffer_reset(GstVideoFrame *frame,
++                                          GstRgaImportedBuffer *imported) {
++  if (imported == NULL) {
++    return;
++  }
++  if (imported->mapped && frame != NULL) {
++    gst_buffer_unmap(frame->buffer, &imported->map_info);
++    imported->mapped = FALSE;
++  }
++  if (imported->handle > 0) {
++    releasebuffer_handle(imported->handle);
++    imported->handle = 0;
+   }
+-  GstBuffer *inbuf = frame->buffer;
+-  if (gst_buffer_n_memory(inbuf) == 1) {
+-    GstMemory *mem = gst_buffer_peek_memory(inbuf, 0);
+-    gsize offset;
++  imported->kind = GST_RGA_MEMORY_HOST;
++  memset(&imported->map_info, 0, sizeof(imported->map_info));
++}
++
++static gboolean gst_rga_import_buffer_from_video_frame(
++    GstVideoFrame *frame, const GstRgaFrameLayout *layout, GstMapFlags map_flag,
++    GstRgaImportedBuffer *imported) {
++  GstBuffer *buffer;
++  im_handle_param_t params;
++
++  g_return_val_if_fail(frame != NULL, FALSE);
++  g_return_val_if_fail(layout != NULL, FALSE);
++  g_return_val_if_fail(imported != NULL, FALSE);
++
++  memset(imported, 0, sizeof(*imported));
++  imported->kind = GST_RGA_MEMORY_HOST;
++
++  memset(&params, 0, sizeof(params));
++  params.width = layout->width;
++  params.height = layout->height;
++  params.format = layout->format;
++
++  buffer = frame->buffer;
++  if (gst_buffer_n_memory(buffer) == 1) {
++    GstMemory *mem = gst_buffer_peek_memory(buffer, 0);
++    gsize offset = 0;
+ 
+     if (gst_is_dmabuf_memory(mem)) {
+       gst_memory_get_sizes(mem, &offset, NULL);
+-      if (!offset) info->fd = gst_dmabuf_memory_get_fd(mem);
++      if (offset == 0) {
++        imported->handle =
++            importbuffer_fd(gst_dmabuf_memory_get_fd(mem), &params);
++        if (imported->handle > 0) {
++          imported->kind = GST_RGA_MEMORY_DMABUF;
++          return TRUE;
++        }
++      }
+     }
+   }
+ 
+-  if (info->fd <= 0) {
+-    gst_buffer_map(inbuf, mapInfo, mapFlag);
+-    info->virAddr = mapInfo->data;
++  if (!gst_buffer_map(buffer, &imported->map_info, map_flag)) {
++    return FALSE;
++  }
++  imported->mapped = TRUE;
++  imported->handle = importbuffer_virtualaddr(imported->map_info.data, &params);
++  if (imported->handle <= 0) {
++    gst_rga_imported_buffer_reset(frame, imported);
++    return FALSE;
+   }
+   return TRUE;
+ }
+ 
++static gboolean gst_rga_caps_features_contains_dmabuf(
++    const GstCapsFeatures *features) {
++  return features != NULL && !gst_caps_features_is_any(features) &&
++         gst_caps_features_contains(features, GST_CAPS_FEATURE_MEMORY_DMABUF);
++}
++
+ static GstCaps *gst_rga_video_convert_transform_caps(GstBaseTransform *trans,
+                                                      GstPadDirection direction,
+                                                      GstCaps *caps,
+@@ -325,6 +440,14 @@ static GstCaps *gst_rga_video_convert_transform_caps(GstBaseTransform *trans,
+                                   "chroma-site", NULL);
+     }
+ 
++    if (!gst_caps_features_is_any(features) &&
++        !gst_rga_caps_features_contains_dmabuf(features)) {
++      GstStructure *dmabuf_structure = gst_structure_copy(structure);
++      GstCapsFeatures *dmabuf_features =
++          gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_DMABUF, NULL);
++      gst_caps_append_structure_full(ret, dmabuf_structure, dmabuf_features);
++    }
++
+     gst_caps_append_structure_full(ret, structure,
+                                    gst_caps_features_copy(features));
+   }
+@@ -369,16 +492,18 @@ static void gst_rga_video_convert_get_property(GObject *object, guint prop_id,
+   }
+ }
+ 
+-static void gst_rga_video_convert_init(GstRgaVideoConvert *rgavideoconvert) {}
++static void gst_rga_video_convert_init(GstRgaVideoConvert *rgavideoconvert) {
++  rgavideoconvert->last_src_memory_kind = -1;
++  rgavideoconvert->last_dst_memory_kind = -1;
++}
+ 
+ static gboolean gst_rga_video_convert_start(GstBaseTransform *trans) {
+   GstRgaVideoConvert *rgavideoconvert = gst_rga_video_convert(trans);
+ 
+   GST_DEBUG_OBJECT(rgavideoconvert, "start");
++  rgavideoconvert->last_src_memory_kind = -1;
++  rgavideoconvert->last_dst_memory_kind = -1;
+   c_RkRgaInit();
+-  if (rgavideoconvert->core_mask) {
+-    imconfig(IM_CONFIG_SCHEDULER_CORE, rgavideoconvert->core_mask);
+-  }
+   return TRUE;
+ }
+ 
+@@ -386,6 +511,8 @@ static gboolean gst_rga_video_convert_stop(GstBaseTransform *trans) {
+   GstRgaVideoConvert *rgavideoconvert = gst_rga_video_convert(trans);
+ 
+   GST_DEBUG_OBJECT(rgavideoconvert, "stop");
++  rgavideoconvert->last_src_memory_kind = -1;
++  rgavideoconvert->last_dst_memory_kind = -1;
+   c_RkRgaDeInit();
+   return TRUE;
+ }
+@@ -402,7 +529,7 @@ static gboolean gst_rga_video_convert_set_info(GstVideoFilter *filter,
+   GstVideoFormat out_format = GST_VIDEO_INFO_FORMAT(out_info);
+ 
+   if (gst_gst_format_to_rga_format(in_format) == RK_FORMAT_UNKNOWN ||
+-      gst_gst_format_to_rga_format(in_format) == RK_FORMAT_UNKNOWN) {
++      gst_gst_format_to_rga_format(out_format) == RK_FORMAT_UNKNOWN) {
+     GST_INFO_OBJECT(filter, "don't support format. in format=%d,out format=%d",
+                     in_format, out_format);
+     return FALSE;
+@@ -414,42 +541,100 @@ static gboolean gst_rga_video_convert_set_info(GstVideoFilter *filter,
+ static GstFlowReturn gst_rga_video_convert_transform_frame(
+     GstVideoFilter *filter, GstVideoFrame *inframe, GstVideoFrame *outframe) {
+   GstRgaVideoConvert *rgavideoconvert = gst_rga_video_convert(filter);
++  GstRgaFrameLayout src_layout;
++  GstRgaFrameLayout dst_layout;
++  GstRgaImportedBuffer imported_src;
++  GstRgaImportedBuffer imported_dst;
++  rga_buffer_t src_buffer;
++  rga_buffer_t dst_buffer;
++  rga_buffer_t pat_buffer;
++  im_rect src_rect;
++  im_rect dst_rect;
++  im_rect pat_rect;
++  IM_STATUS check_ret;
++  IM_STATUS process_ret;
++  int usage;
++  im_opt_t opt;
+ 
+   GST_DEBUG_OBJECT(rgavideoconvert, "transform_frame");
+ 
+-  GstMapInfo inMapinfo = {
+-      0,
+-  };
+-  GstMapInfo outMapinfo = {
+-      0,
+-  };
+-
+-  rga_info_t src_info = {
+-      0,
+-  };
+-  rga_info_t dst_info = {
+-      0,
+-  };
+-
+-  if (!gst_rga_info_from_video_frame(&src_info, inframe, &inMapinfo,
+-                                     GST_MAP_READ))
++  memset(&src_layout, 0, sizeof(src_layout));
++  memset(&dst_layout, 0, sizeof(dst_layout));
++  memset(&imported_src, 0, sizeof(imported_src));
++  memset(&imported_dst, 0, sizeof(imported_dst));
++  memset(&src_buffer, 0, sizeof(src_buffer));
++  memset(&dst_buffer, 0, sizeof(dst_buffer));
++  memset(&pat_buffer, 0, sizeof(pat_buffer));
++  memset(&src_rect, 0, sizeof(src_rect));
++  memset(&dst_rect, 0, sizeof(dst_rect));
++  memset(&pat_rect, 0, sizeof(pat_rect));
++  memset(&opt, 0, sizeof(opt));
++  opt.version = RGA_CURRENT_API_HEADER_VERSION;
++
++  if (!gst_fill_rga_frame_layout(inframe, &src_layout) ||
++      !gst_fill_rga_frame_layout(outframe, &dst_layout)) {
++    GST_WARNING_OBJECT(filter, "failed to resolve frame layout");
+     return GST_FLOW_ERROR;
++  }
+ 
+-  if (!gst_rga_info_from_video_frame(&dst_info, outframe, &outMapinfo,
+-                                     GST_MAP_WRITE))
++  if (!gst_rga_import_buffer_from_video_frame(inframe, &src_layout,
++                                              GST_MAP_READ, &imported_src)) {
++    GST_WARNING_OBJECT(filter, "failed to import source frame");
+     return GST_FLOW_ERROR;
++  }
++
++  if (!gst_rga_import_buffer_from_video_frame(outframe, &dst_layout,
++                                              GST_MAP_WRITE, &imported_dst)) {
++    GST_WARNING_OBJECT(filter, "failed to import destination frame");
++    gst_rga_imported_buffer_reset(inframe, &imported_src);
++    return GST_FLOW_ERROR;
++  }
++
++  gst_rga_maybe_log_memory_path(rgavideoconvert, "src",
++                                &rgavideoconvert->last_src_memory_kind,
++                                &imported_src, &src_layout);
++  gst_rga_maybe_log_memory_path(rgavideoconvert, "dst",
++                                &rgavideoconvert->last_dst_memory_kind,
++                                &imported_dst, &dst_layout);
++
++  src_buffer = wrapbuffer_handle(imported_src.handle, src_layout.width,
++                                 src_layout.height, src_layout.format,
++                                 src_layout.wstride, src_layout.hstride);
++  dst_buffer = wrapbuffer_handle(imported_dst.handle, dst_layout.width,
++                                 dst_layout.height, dst_layout.format,
++                                 dst_layout.wstride, dst_layout.hstride);
++
++  src_rect.x = 0;
++  src_rect.y = 0;
++  src_rect.width = src_layout.width;
++  src_rect.height = src_layout.height;
++  dst_rect.x = 0;
++  dst_rect.y = 0;
++  dst_rect.width = dst_layout.width;
++  dst_rect.height = dst_layout.height;
++
++  usage = 0;
++  check_ret = imcheck(src_buffer, dst_buffer, src_rect, dst_rect, usage);
++  if (check_ret < 0) {
++    GST_WARNING_OBJECT(filter, "RGA check failed: %s",
++                       imStrError((int)check_ret));
++    gst_rga_imported_buffer_reset(inframe, &imported_src);
++    gst_rga_imported_buffer_reset(outframe, &imported_dst);
++    return GST_FLOW_ERROR;
++  }
+ 
+-  gboolean ret = TRUE;
+-  src_info.core = dst_info.core = rgavideoconvert->core_mask;
+-  if (c_RkRgaBlit(&src_info, &dst_info, NULL) < 0) {
+-    GST_WARNING_OBJECT(filter, "failed to blit");
+-    ret = FALSE;
++  if (rgavideoconvert->core_mask != IM_SCHEDULER_DEFAULT) {
++    opt.core = rgavideoconvert->core_mask;
+   }
+ 
+-  gst_buffer_unmap(inframe->buffer, &inMapinfo);
+-  gst_buffer_unmap(outframe->buffer, &outMapinfo);
++  process_ret = improcessOpt(src_buffer, dst_buffer, pat_buffer, src_rect,
++                             dst_rect, pat_rect, -1, NULL, &opt, usage);
++  gst_rga_imported_buffer_reset(inframe, &imported_src);
++  gst_rga_imported_buffer_reset(outframe, &imported_dst);
+ 
+-  if (!ret) {
++  if (process_ret <= 0) {
++    GST_WARNING_OBJECT(filter, "failed to process frame: %s",
++                       imStrError((int)process_ret));
+     return GST_FLOW_ERROR;
+   }
+ 
+diff --git a/plugins/gstrgavideoconvert.h b/plugins/gstrgavideoconvert.h
+index 12f872d..fcd7cfc 100644
+--- a/plugins/gstrgavideoconvert.h
++++ b/plugins/gstrgavideoconvert.h
+@@ -43,6 +43,8 @@ typedef struct _GstRgaVideoConvertClass GstRgaVideoConvertClass;
+ struct _GstRgaVideoConvert {
+   GstVideoFilter base_rgavideoconvert;
+   guint32 core_mask;
++  gint last_src_memory_kind;
++  gint last_dst_memory_kind;
+ };
+ 
+ struct _GstRgaVideoConvertClass {

@@ -13,6 +13,7 @@ RGA is Rockchip’s on‑chip 2D engine that performs BLIT, resize, rotation and
   - [Features](#features)
   - [Requirements](#requirements)
   - [Building \& Installation](#building--installation)
+  - [Applying the source patch](#applying-the-source-patch)
   - [Quick Start](#quick-start)
   - [Advanced Usage](#advanced-usage)
     - [`core-mask` Property](#core-mask-property)
@@ -144,6 +145,93 @@ Element Properties:
                         flags: readable, writable
                         Boolean. Default: true
 ```
+
+## Applying the source patch
+
+[`0001-dmabuf-memory-import-and-rga-core-selection.patch`](patches/0001-dmabuf-memory-import-and-rga-core-selection.patch)
+targets the baseline source at commit `223ecb2` in the original repository. It
+contains only changes to `plugins/gstrgavideoconvert.c` and
+`plugins/gstrgavideoconvert.h`.
+
+### From the new repository
+
+```bash
+git clone https://github.com/rrrrio/gstreamer-rga.git
+cd gstreamer-rga
+PATCH_FILE="$PWD/patches/0001-dmabuf-memory-import-and-rga-core-selection.patch"
+git apply --check "$PATCH_FILE"
+git apply "$PATCH_FILE"
+```
+
+The new repository already contains the patch, so use its path directly without
+checking a commit ID.
+
+### From the original repository
+
+```bash
+git clone --branch master https://github.com/corenel/gstreamer-rga.git gstreamer-rga-original
+cd gstreamer-rga-original
+# Confirm the exact original-repository commit required by the patch.
+git switch --detach 223ecb2
+test "$(git rev-parse --short HEAD)" = "223ecb2"
+
+# PATCH_FILE must point to the patch obtained from the new repository.
+PATCH_FILE="/absolute/path/to/gstreamer-rga/patches/0001-dmabuf-memory-import-and-rga-core-selection.patch"
+git apply --check "$PATCH_FILE"
+git apply "$PATCH_FILE"
+```
+
+After applying the patch from either source, build and install it:
+
+```bash
+git status --short
+meson setup build
+ninja -C build
+sudo ninja -C build install
+```
+
+After applying and building, verify the source and plugin:
+
+```bash
+git diff --stat
+git diff --check
+gst-inspect-1.0 rgavideoconvert
+gst-launch-1.0 -e videotestsrc num-buffers=10 ! \
+  video/x-raw,width=1920,height=1080,format=NV12 ! \
+  rgavideoconvert ! video/x-raw,width=640,height=480,format=BGR ! fakesink
+```
+
+After installation, verify directly that the loaded plugin contains the new patch logic.
+The plugin version is unchanged, so checking only the version number is insufficient:
+
+```bash
+installed_plugin="$(gst-inspect-1.0 rgavideoconvert \
+  | sed -n 's/^  Filename[[:space:]]*//p')"
+test -n "$installed_plugin" && test -f "$installed_plugin"
+gst-inspect-1.0 rgavideoconvert \
+  | grep -F 'video/x-raw(memory:DMABuf)'
+strings "$installed_plugin" | grep -F 'memory path='
+echo "installed plugin: $installed_plugin"
+```
+
+Successful output from both `grep` commands confirms that the installed plugin
+contains the new DMABUF caps and memory-path logging logic. The old plugin does
+not contain these markers. If the path points to an old install, set
+`GST_PLUGIN_PATH_1_0` to the intended directory, clear `~/.cache/gstreamer-1.0/`,
+and run `gst-inspect-1.0` again.
+
+The inspection output should include `video/x-raw(memory:DMABuf)` in the pad
+caps. For a pipeline that supplies DMABUF buffers, use
+`GST_DEBUG="rgavideoconvert:6"` and check for `memory path=dmabuf` in the log.
+`memory path=host-import` indicates the host-memory fallback path.
+
+Use `git apply -R "$PATCH_FILE"` to roll back the change. Do not apply
+the patch again if the working tree already contains these source changes.
+
+The pipeline test requires the Rockchip `/dev/rga` device node. If the log reports
+`failed to open /dev/rga`, run the runtime test on a target board with the RGA
+driver loaded; patch application and compilation can still be verified without
+the device.
 
 ## Quick Start
 
